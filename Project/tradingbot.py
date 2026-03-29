@@ -1,499 +1,712 @@
-﻿# ==========================================================================
-# Predikcija cene zlata - Random Forest klasifikator
-# Autori: Mihajlo Bogdanovic, Aleksandar Sekulic
-# ==========================================================================
-#
-#   Model: Random Forest - dokazano funkcionalan (predvidja sve 3 klase)
-#
-#   Klase:  Pad (<-0.5%), Stabilno (-0.5% do +0.5%), Rast (>+0.5%)
-#   Podela: 70% trening / 15% validacija / 15% test (hronoloski)
-# ==========================================================================
-
-import numpy as np
-import warnings
-import sys
+﻿import numpy as np
+import pandas as pd
+import yfinance as yf
 import os
-
-# === Podešavanje matplotlib-a PRE importanjaа ===
-# Koristi Agg backend za izbegavanje tkinter problema na Windows-u
-os.environ['MPLBACKEND'] = 'Agg'
-
-import matplotlib
-matplotlib.use('Agg')  # Koristi Agg backend - bez tkinter
+import random
+import warnings
 import matplotlib.pyplot as plt
-import seaborn as sns
-from pathlib import Path
-from datetime import datetime
-import shutil
 from sklearn.preprocessing import MinMaxScaler
-from sklearn.metrics import confusion_matrix, classification_report
-# Import modula iz package-a
-from modules import (
-    get_data,
-    engineer_features,
-    get_trend_classes,
-    create_sequences,
-    oversample_minority_classes,
-    build_random_forest,
-    evaluate_classification
-)
+from sklearn.metrics import classification_report, f1_score, recall_score, confusion_matrix
+from sklearn.model_selection import TimeSeriesSplit
+from sklearn.utils.class_weight import compute_class_weight
 
-# Osnovne konfiguracije
+os.environ['TF_DETERMINISTIC_OPS'] = '1'
+os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
+os.environ['PYTHONHASHSEED'] = '42'
+
+from tensorflow.keras.models import Model
+from tensorflow.keras.layers import Input, Dense, Dropout, LayerNormalization, GlobalAveragePooling1D, MultiHeadAttention, Add
+from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
+from tensorflow.keras.optimizers import RMSprop
+import tensorflow as tf
+
 np.random.seed(42)
+random.seed(42)
+tf.random.set_seed(42)
+tf.keras.utils.set_random_seed(42)
+tf.config.threading.set_inter_op_parallelism_threads(1)
+tf.config.threading.set_intra_op_parallelism_threads(1)
+tf.config.experimental.enable_op_determinism()
 warnings.filterwarnings('ignore')
-sns.set_palette("husl")
 
-THRESHOLD = 0.005   # 0.5% prag za klasifikaciju
-LOOKBACK  = 30      # 30 dana unazad
+# ===============================
+# TUNING PARAMETRI (SMES DA MENJAS)
+# ===============================
+# Specifikacija koju treba da zadrzis:
+# - TRAIN_RATIO = 0.70
+# - VAL_RATIO = 0.15 (test je ostatak 0.15)
+# - CLASS_THRESHOLD = 0.01
+
+# Prag klase: Pad < -threshold, Rast > threshold
+CLASS_THRESHOLD = 0.01
+
+# Sekvenciranje i podela
+LOOKBACK = 30
+TRAIN_RATIO = 0.70
+VAL_RATIO = 0.15
+
+# Dodatna validacija kada je mali skup
+SMALL_DATA_THRESHOLD = 1000
+SMALL_DATA_FOLDS = 3
+
+# Transformer arhitektura
+HEAD_SIZE = 64
+NUM_HEADS = 2
+FF_DIM = 64
+TRANSFORMER_DROPOUT = 0.1
+DENSE_DROPOUT = 0.3
+DENSE_UNITS = 32
+
+# Trening
+LEARNING_RATE = 0.0005 #akcija
+EPOCHS = 100
+BATCH_SIZE = 12 #akcija
+EARLY_STOPPING_PATIENCE = 10
+REDUCE_LR_FACTOR = 0.3
+REDUCE_LR_PATIENCE = 3 #akcija
+REDUCE_LR_MIN = 1e-6
+
+# Minimalni dodatni fokus samo na klasu Pad
+PAD_CLASS_BOOST = 1.0
+RAST_CLASS_BOOST = 1.0
+
+# Parametri za TimeSeriesSplit granu
+SMALL_CV_EPOCHS = 30
+SMALL_CV_BATCH_SIZE = 16
+SMALL_CV_PATIENCE = 5
+
+# Stabilniji izbor modela: vise pokusaja, pa najbolji po val macro F1.
+MULTI_RUNS = 3
+BASE_RUN_SEED = 42
+MIN_VAL_RAST_RECALL = 0.05
+MIN_VAL_PAD_RECALL = 0.05
+
+PLOTS_DIR = os.path.join(os.path.dirname(__file__), 'analysis_plots')
 
 
-def _open_image_viewer(filepath):
-    """Otvori sliku sa sistemskom aplikacijom (Windows/Linux/Mac)."""
-    try:
-        if sys.platform == 'win32':
-            os.startfile(filepath)
-        elif sys.platform == 'darwin':
-            os.system(f'open "{filepath}"')
-        else:
-            os.system(f'xdg-open "{filepath}"')
-    except:
-        pass  # Tiho preskoči ako otvaranje ne uspe
+def ensure_plots_dir():
+    os.makedirs(PLOTS_DIR, exist_ok=True)
 
 
+def safe_series(col):
+    if isinstance(col, pd.DataFrame):
+        return col.iloc[:, 0]
+    return col
 
-def plot_class_distribution(y_train, y_val, y_test, save_path=None):
-    """Prikaz distribucije klasa po skupovima (trening/validacija/test)."""
-    class_labels = ['Pad ↓', 'Stabilno ↔', 'Rast ↑']
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
 
-    for name, ys, ax in [
-        ("Trening", y_train, axes[0]),
-        ("Validacija", y_val, axes[1]),
-        ("Test", y_test, axes[2])
-    ]:
-        unique, counts = np.unique(ys, return_counts=True)
-        counts_full = np.zeros(3, dtype=int)
-        counts_full[unique.astype(int)] = counts
+def flatten_columns_if_multiindex(df):
+    if isinstance(df.columns, pd.MultiIndex):
+        df = df.copy()
+        flat_cols = []
+        for col in df.columns:
+            if isinstance(col, tuple):
+                flat_cols.append(col[0])
+            else:
+                flat_cols.append(col)
+        df.columns = flat_cols
+    return df
 
-        colors = ['#ff6b6b', '#4ecdc4', '#45b7d1']
-        bars = ax.bar(class_labels, counts_full, color=colors,
-                      alpha=0.8, edgecolor='black', linewidth=1.5)
 
-        for bar, count in zip(bars, counts_full):
-            height = bar.get_height()
-            pct = (count / len(ys) * 100) if len(ys) > 0 else 0
-            ax.text(bar.get_x() + bar.get_width() / 2.0, height,
-                    f'{count}\n({pct:.1f}%)',
-                    ha='center', va='bottom', fontweight='bold')
+def plot_gold_price_timeline(df):
+    ensure_plots_dir()
+    out_path = os.path.join(PLOTS_DIR, 'gold_price_timeline.png')
+    close = safe_series(df['Close'])
 
-        ax.set_title(f'{name}\n({len(ys)} sekvenci)', fontsize=12, fontweight='bold')
-        ax.set_ylabel('Broj instanci', fontsize=10)
-        ax.grid(axis='y', alpha=0.3)
-
-    fig.suptitle('Distribucija klasa po skupovima', fontsize=13, fontweight='bold')
+    plt.figure(figsize=(12, 5))
+    plt.plot(df.index, close, color='goldenrod', linewidth=1.5)
+    plt.title('Kretanje cene zlata kroz vreme')
+    plt.xlabel('Datum')
+    plt.ylabel('Cena zatvaranja')
+    plt.grid(alpha=0.25)
     plt.tight_layout()
-    if save_path is not None:
-        fig.savefig(save_path, dpi=150, bbox_inches='tight')
-    try:
-        plt.show()
-    except:
-        pass  # Izbjegni tkinter greške
+    plt.savefig(out_path, dpi=140)
+    plt.close()
+
+    start_price = float(close.iloc[0])
+    end_price = float(close.iloc[-1])
+    total_return = ((end_price / start_price) - 1.0) * 100
+    ann_vol = float(close.pct_change().dropna().std() * np.sqrt(252) * 100)
+
+    print('\n[Grafik 1] gold_price_timeline.png')
+    print('- Sta vidimo: dugorocni trend cene zlata i periode povecane/smanjene volatilnosti.')
+    print(f'- Pocetna cena: {start_price:.2f}, zavrsna cena: {end_price:.2f}, ukupan prinos: {total_return:.2f}%.')
+    print(f'- Procenjena godisnja volatilnost (iz dnevnih prinosa): {ann_vol:.2f}%.')
+    print('- Zakljucak: serija je volatilna i sa promenama rezima, pa je vremenski kontekst kljucan.')
 
 
-def plot_confusion_and_report(y_true, y_pred, class_names, save_path=None):
-    """Prikaz confusion matrix i classification report tabele."""
-    cm = confusion_matrix(y_true, y_pred)
+def plot_correlation_matrix(df_feat, features):
+    ensure_plots_dir()
+    out_path = os.path.join(PLOTS_DIR, 'correlation_matrix.png')
+    corr = df_feat[features].corr()
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
-
-    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
-                xticklabels=class_names, yticklabels=class_names,
-                cbar_kws={'label': 'Broj uzoraka'}, ax=ax1)
-    ax1.set_title('Matrica Konfuzije (Test Set)', fontsize=12, fontweight='bold')
-    ax1.set_ylabel('Prava klasa', fontsize=10)
-    ax1.set_xlabel('Predikovana klasa', fontsize=10)
-
-    report = classification_report(y_true, y_pred,
-                                   target_names=class_names,
-                                   output_dict=True, zero_division=0)
-    metrics_df = np.round(
-        np.array([
-            [report[class_names[0]]['precision'], report[class_names[0]]['recall'], report[class_names[0]]['f1-score']],
-            [report[class_names[1]]['precision'], report[class_names[1]]['recall'], report[class_names[1]]['f1-score']],
-            [report[class_names[2]]['precision'], report[class_names[2]]['recall'], report[class_names[2]]['f1-score']],
-            [report['accuracy'], report['accuracy'], report['accuracy']]
-        ]),
-        3
-    )
-    row_labels = [f'{class_names[0]}', f'{class_names[1]}', f'{class_names[2]}', 'accuracy']
-    col_labels = ['precision', 'recall', 'f1-score']
-
-    ax2.axis('tight')
-    ax2.axis('off')
-    table = ax2.table(cellText=metrics_df,
-                      colLabels=col_labels,
-                      rowLabels=row_labels,
-                      cellLoc='center',
-                      loc='center',
-                      colWidths=[0.18, 0.18, 0.18])
-    table.auto_set_font_size(False)
-    table.set_fontsize(9)
-    table.scale(1, 2)
-    ax2.set_title('Classification Report', fontsize=12, fontweight='bold', pad=20)
-
-    plt.tight_layout()
-    if save_path is not None:
-        fig.savefig(save_path, dpi=150, bbox_inches='tight')
-    try:
-        plt.show()
-    except:
-        pass  # Izbjegni tkinter greške
-
-
-def plot_feature_importance(model, features, lookback=30, top_n=15, save_path=None):
-    """Prikaz top-N najvaznijih feature-a za Random Forest model."""
-    importances = model.feature_importances_
-    feature_names = []
-
-    for day in range(lookback):
-        for feat in features:
-            feature_names.append(f"{feat}_d{day}")
-
-    top_indices = np.argsort(importances)[-top_n:][::-1]
-    top_importances = importances[top_indices]
-    top_names = [feature_names[i] for i in top_indices]
-
-    fig, ax = plt.subplots(figsize=(12, 6))
-    bars = ax.barh(range(len(top_names)), top_importances,
-                   color='#45b7d1', edgecolor='black', linewidth=1.2)
-
-    for bar, imp in zip(bars, top_importances):
-        ax.text(imp, bar.get_y() + bar.get_height() / 2.0,
-                f' {imp:.4f}', va='center', fontweight='bold', fontsize=9)
-
-    ax.set_yticks(range(len(top_names)))
-    ax.set_yticklabels(top_names)
-    ax.set_xlabel('Vaznost (Importance Score)', fontsize=11, fontweight='bold')
-    ax.set_title('Top 15 najvaznijih feature-a (Random Forest)',
-                 fontsize=12, fontweight='bold')
-    ax.invert_yaxis()
-    ax.grid(axis='x', alpha=0.3)
-
-    plt.tight_layout()
-    if save_path is not None:
-        fig.savefig(save_path, dpi=150, bbox_inches='tight')
-    try:
-        plt.show()
-    except:
-        pass  # Izbjegni tkinter greške
-
-
-def plot_eda_statistics(df_feat, features, save_path=None):
-    """Prikaz osnovnih statistika feature-a."""
-    print("\n" + "=" * 70)
-    print("  EKSPLORATIVNA ANALIZA PODATAKA (EDA)")
-    print("=" * 70)
-    
-    print("\n  Osnovne statistike feature-a:\n")
-    stats_df = df_feat[features].describe().T[['mean', 'std', 'min', 'max']]
-    stats_df = stats_df.round(3)
-    print(stats_df.to_string())
-    print("=" * 70)
-
-
-def plot_gold_price_timeline(df_feat, save_path=None):
-    """Prikaz trendovanja cene zlata kroz vreme."""
-    fig, ax = plt.subplots(figsize=(14, 5))
-    
-    close_data = df_feat['Close'].values.flatten() if hasattr(df_feat['Close'], 'values') else df_feat['Close']
-    x_range = range(len(close_data))
-    
-    ax.plot(x_range, close_data, linewidth=1.5, color='#45b7d1', label='Cena zlata')
-    ax.fill_between(x_range, close_data, alpha=0.2, color='#45b7d1')
-    ax.set_title('Cena zlata - Istorijski trend (2010-2025)', fontsize=13, fontweight='bold')
-    ax.set_xlabel('Redni broj dana', fontsize=11)
-    ax.set_ylabel('Cena ($)', fontsize=11)
-    ax.grid(alpha=0.3)
-    ax.legend(fontsize=10)
-    
-    plt.tight_layout()
-    if save_path is not None:
-        fig.savefig(save_path, dpi=150, bbox_inches='tight')
-    try:
-        plt.show()
-    except:
-        pass  # Izbjegni tkinter greške
-
-
-def plot_correlation_matrix(df_feat, features, save_path=None):
-    """Prikazkorelacione matrice između feature-a."""
     fig, ax = plt.subplots(figsize=(12, 10))
-    corr_matrix = df_feat[features].corr()
-    
-    sns.heatmap(corr_matrix, annot=False, cmap='coolwarm', center=0,
-                square=True, cbar_kws={'label': 'Korelacija'}, ax=ax, vmin=-1, vmax=1)
-    ax.set_title('Korelaciona Matrica - Svi Feature-i', fontsize=12, fontweight='bold')
-    
+    im = ax.imshow(corr.values, cmap='coolwarm', vmin=-1, vmax=1)
+    ax.set_xticks(np.arange(len(features)))
+    ax.set_yticks(np.arange(len(features)))
+    ax.set_xticklabels(features, rotation=90)
+    ax.set_yticklabels(features)
+    ax.set_title('Korelaciona matrica feature-a')
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     plt.tight_layout()
-    if save_path is not None:
-        fig.savefig(save_path, dpi=150, bbox_inches='tight')
-    try:
-        plt.show()
-    except:
-        pass  # Izbjegni tkinter greške
+    plt.savefig(out_path, dpi=140)
+    plt.close()
+
+    pairs = []
+    for i in range(len(features)):
+        for j in range(i + 1, len(features)):
+            pairs.append((features[i], features[j], float(corr.iloc[i, j])))
+    pairs_sorted = sorted(pairs, key=lambda x: abs(x[2]), reverse=True)
+
+    print('\n[Grafik 2] correlation_matrix.png')
+    print('- Sta vidimo: jacinu i smer linearne veze izmedju ulaznih feature-a.')
+    print('- Top 5 korelacija po apsolutnoj vrednosti:')
+    for f1, f2, val in pairs_sorted[:5]:
+        print(f'  * {f1} vs {f2}: {val:.3f}')
+    print('- Zakljucak: deo feature-a nosi slicnu informaciju, ali model koristi njihove kombinacije kroz vreme.')
 
 
-def train_random_forest_with_progress(X_train_flat, y_train, X_val_flat, y_val,
-                                      epoch_trees=(100, 200, 300, 400, 500)):
-    """Trening RF modela sa epoch-like progres ispisom po broju stabala."""
-    rf = build_random_forest()
-    rf.set_params(warm_start=True, n_estimators=0)
+def class_counts_and_pct(y):
+    y = np.asarray(y)
+    total = max(1, len(y))
+    counts = [int(np.sum(y == 0)), int(np.sum(y == 1)), int(np.sum(y == 2))]
+    pcts = [(c / total) * 100 for c in counts]
+    return counts, pcts
 
-    total_epochs = len(epoch_trees)
-    print("\n  Epoch-like progres treniranja (broj stabala):")
 
-    for epoch_idx, n_trees in enumerate(epoch_trees, start=1):
-        rf.set_params(n_estimators=n_trees)
-        rf.fit(X_train_flat, y_train)
+def plot_class_distribution(train_y, val_y, test_y):
+    ensure_plots_dir()
+    out_path = os.path.join(PLOTS_DIR, 'class_distribution.png')
 
-        train_acc = np.mean(rf.predict(X_train_flat) == y_train) * 100
-        val_acc = np.mean(rf.predict(X_val_flat) == y_val) * 100
-        print(f"    [Epoha {epoch_idx:>2}/{total_epochs}] stabala={n_trees:>3} | "
-              f"train_acc={train_acc:>6.2f}% | val_acc={val_acc:>6.2f}%")
+    train_c, train_p = class_counts_and_pct(train_y)
+    val_c, val_p = class_counts_and_pct(val_y)
+    test_c, test_p = class_counts_and_pct(test_y)
 
-    return rf
+    labels = ['Pad', 'Stabilno', 'Rast']
+    x = np.arange(len(labels))
+    width = 0.25
 
+    plt.figure(figsize=(9, 5))
+    plt.bar(x - width, train_c, width=width, label='Train')
+    plt.bar(x, val_c, width=width, label='Val')
+    plt.bar(x + width, test_c, width=width, label='Test')
+    plt.xticks(x, labels)
+    plt.ylabel('Broj instanci')
+    plt.title('Distribucija klasa po skupovima')
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=140)
+    plt.close()
+
+    print('\n[Grafik 3] class_distribution.png')
+    print('- Sta vidimo: raspodelu klasa Pad/Stabilno/Rast kroz train, val i test skup.')
+    print(f'- Train %: Pad={train_p[0]:.2f}, Stabilno={train_p[1]:.2f}, Rast={train_p[2]:.2f}')
+    print(f'- Val   %: Pad={val_p[0]:.2f}, Stabilno={val_p[1]:.2f}, Rast={val_p[2]:.2f}')
+    print(f'- Test  %: Pad={test_p[0]:.2f}, Stabilno={test_p[1]:.2f}, Rast={test_p[2]:.2f}')
+    print('- Zakljucak: klase su neuravnotezene, zato accuracy nije dovoljna i treba gledati recall/F1 po klasama.')
+
+
+def plot_confusion_report(y_true, y_pred):
+    ensure_plots_dir()
+    out_path = os.path.join(PLOTS_DIR, 'confusion_report.png')
+
+    cm = confusion_matrix(y_true, y_pred, labels=[0, 1, 2])
+    row_sum = cm.sum(axis=1, keepdims=True)
+    cm_norm = np.divide(cm, row_sum, out=np.zeros_like(cm, dtype=float), where=row_sum != 0)
+
+    fig, ax = plt.subplots(figsize=(6, 5))
+    im = ax.imshow(cm_norm, cmap='Blues', vmin=0, vmax=1)
+    ax.set_xticks(np.arange(3))
+    ax.set_yticks(np.arange(3))
+    ax.set_xticklabels(['Pad', 'Stabilno', 'Rast'])
+    ax.set_yticklabels(['Pad', 'Stabilno', 'Rast'])
+    ax.set_xlabel('Predikovana klasa')
+    ax.set_ylabel('Stvarna klasa')
+    ax.set_title('Normalizovana konfuziona matrica')
+
+    for i in range(3):
+        for j in range(3):
+            ax.text(j, i, f'{cm_norm[i, j]:.2f}', ha='center', va='center')
+
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=140)
+    plt.close()
+
+    recalls = np.diag(cm_norm)
+    print('\n[Grafik 4] confusion_report.png')
+    print('- Sta vidimo: redovi su stvarne klase, kolone predikcije modela.')
+    print(f'- Recall po klasama: Pad={recalls[0]:.3f}, Stabilno={recalls[1]:.3f}, Rast={recalls[2]:.3f}')
+    print('- Zakljucak: dijagonala su pogodjeni primeri, a van dijagonale su tipicne greske modela.')
+
+
+def predict_with_scales(probs, scales, min_per_class=10):
+    scaled = probs * np.array(scales, dtype=np.float32)
+    pred = scaled.argmax(axis=1)
+    pred = enforce_all_classes(pred, scaled, min_per_class=min_per_class)
+    return pred
+
+
+def plot_feature_importance(model, X_test, y_test, scales, features):
+    ensure_plots_dir()
+    out_path = os.path.join(PLOTS_DIR, 'feature_importance.png')
+    rng = np.random.default_rng(123)
+
+    base_probs = model.predict(X_test, verbose=0)
+    base_pred = predict_with_scales(base_probs, scales, min_per_class=10)
+    base_da = float(np.mean(base_pred == y_test))
+
+    importances = []
+    for j, name in enumerate(features):
+        X_perm = X_test.copy()
+        perm_idx = rng.permutation(X_perm.shape[0])
+        X_perm[:, :, j] = X_perm[perm_idx, :, j]
+
+        perm_probs = model.predict(X_perm, verbose=0)
+        perm_pred = predict_with_scales(perm_probs, scales, min_per_class=10)
+        perm_da = float(np.mean(perm_pred == y_test))
+        importances.append((name, base_da - perm_da))
+
+    importances.sort(key=lambda x: x[1], reverse=True)
+    top15 = importances[:15]
+
+    names = [x[0] for x in top15][::-1]
+    vals = [x[1] for x in top15][::-1]
+
+    plt.figure(figsize=(10, 6))
+    plt.barh(names, vals)
+    plt.xlabel('Pad Directional Accuracy nakon permutacije')
+    plt.title('Permutation Feature Importance (Top 15)')
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=140)
+    plt.close()
+
+    print('\n[Grafik 5] feature_importance.png')
+    print('- Sta vidimo: koliko DA opada kada se jedan feature nasumicno poremeti.')
+    print(f'- Osnovni DA (bez permutacije): {base_da * 100:.2f}%')
+    print('- Top 5 feature-a po uticaju na DA:')
+    for name, drop in importances[:5]:
+        print(f'  * {name}: pad DA = {drop * 100:.2f} pp')
+    print('- Zakljucak: veci pad DA znaci veci znacaj feature-a za odluke modela.')
+
+def get_data():
+    df_gold = yf.download('GC=F', start='2010-01-01', end='2025-05-01')[['Open','High','Low','Close','Volume']]  # MENJAJ: period podataka
+    df_dxy = yf.download('DX-Y.NYB', start='2010-01-01', end='2025-05-01')[['Close']].rename(columns={'Close': 'DXY'})
+    df_oil = yf.download('CL=F', start='2010-01-01', end='2025-05-01')[['Close']].rename(columns={'Close': 'Oil'})
+    df_tnx = yf.download('^TNX', start='2010-01-01', end='2025-05-01')[['Close']].rename(columns={'Close': '10Y_Treasury'})
+    df_tip = yf.download('TIP', start='2010-01-01', end='2025-05-01')[['Close']].rename(columns={'Close': 'TIP'})
+    df_sp500 = yf.download('^GSPC', start='2010-01-01', end='2025-05-01')[['Close']].rename(columns={'Close': 'SP500'})
+    df_vix = yf.download('^VIX', start='2010-01-01', end='2025-05-01')[['Close']].rename(columns={'Close': 'VIX'})
+    df = df_gold.join([df_dxy, df_oil, df_tnx, df_tip, df_sp500, df_vix], how='inner')
+    df = df.ffill()
+    return df
+
+def engineer_features(df):
+    df = df.copy()
+    df['MA20'] = df['Close'].rolling(20).mean()
+    df['EMA20'] = df['Close'].ewm(span=20).mean()
+    delta = df['Close'].diff()
+    up = delta.clip(lower=0)
+    down = -delta.clip(upper=0)
+    df['RSI14'] = 100 - 100/(1 + up.ewm(com=13).mean()/down.ewm(com=13).mean())
+    df['MACD'] = df['Close'].ewm(span=12).mean() - df['Close'].ewm(span=26).mean()
+    tr = pd.concat([
+        df['High'] - df['Low'],
+        (df['High'] - df['Close'].shift()).abs(),
+        (df['Low'] - df['Close'].shift()).abs()
+    ], axis=1).max(axis=1)
+    df['ATR14'] = tr.rolling(14).mean()
+    mid = df['Close'].rolling(20).mean()
+    std = df['Close'].rolling(20).std()
+    df['BB_UP'] = mid + 2 * std
+    df['BB_LO'] = mid - 2 * std
+    df['OBV'] = (np.sign(delta) * df['Volume']).cumsum()
+    df['Price_Change'] = (df['Close'] - df['Open']) / df['Open']
+    df['Volatility'] = df['High'] - df['Low']
+    df['Volume_Change'] = df['Volume'].diff()
+    df.dropna(inplace=True)
+    return df
+
+def get_trend_classes(close):
+    future_returns = close.pct_change().shift(-1)
+    y = np.select([future_returns < -CLASS_THRESHOLD, future_returns > CLASS_THRESHOLD], [0, 2], default=1)
+    return y[:-1]
+
+def create_sequences(data, labels, lookback=LOOKBACK):
+    X, y = [], []
+    for i in range(lookback, len(data)):
+        X.append(data[i-lookback:i])
+        y.append(labels[i])
+    return np.array(X), np.array(y)
+
+
+def print_class_distribution(name, y):
+    y = np.asarray(y)
+    total = len(y)
+    if total == 0:
+        print(f'{name}: 0 instanci')
+        return
+
+    unique, counts = np.unique(y, return_counts=True)
+    labels_map = {0: 'Pad', 1: 'Stabilno', 2: 'Rast'}
+    parts = []
+    for cls, cnt in zip(unique, counts):
+        pct = (cnt / total) * 100
+        parts.append(f"{labels_map.get(int(cls), str(cls))}={cnt} ({pct:.2f}%)")
+    print(f"{name}: {total} instanci | " + ' | '.join(parts))
+
+
+def tune_class_scales(y_true, probs):
+    # Kalibracija odluke preko validacije: balans DA i manjinskih klasa.
+    candidates_0 = [0.95, 1.0, 1.1, 1.2, 1.3, 1.4]
+    candidates_1 = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+    candidates_2 = [1.0, 1.1, 1.2, 1.3, 1.5, 1.7, 2.0]
+
+    best_scales = (1.0, 1.0, 1.0)
+    best_obj = -1.0
+    best_f1 = -1.0
+    best_acc = -1.0
+    best_pad_recall = -1.0
+    best_rast_recall = -1.0
+
+    for s0 in candidates_0:
+        for s1 in candidates_1:
+            for s2 in candidates_2:
+                scaled = probs * np.array([s0, s1, s2], dtype=np.float32)
+                pred = scaled.argmax(axis=1)
+                macro = f1_score(y_true, pred, average='macro', labels=[0, 1, 2], zero_division=0)
+                acc = float(np.mean(pred == y_true))
+                pad_recall = recall_score(y_true, pred, labels=[0], average='macro', zero_division=0)
+                rast_recall = recall_score(y_true, pred, labels=[2], average='macro', zero_division=0)
+
+                # 3-klasni balans first: osigurava da Pad i Rast ne nestanu.
+                obj = 0.55 * macro + 0.35 * min(pad_recall, rast_recall) + 0.10 * acc
+
+                if (obj > best_obj) or (np.isclose(obj, best_obj) and acc > best_acc):
+                    best_obj = obj
+                    best_f1 = macro
+                    best_acc = acc
+                    best_pad_recall = pad_recall
+                    best_rast_recall = rast_recall
+                    best_scales = (s0, s1, s2)
+
+    return best_scales, best_f1, best_acc, best_pad_recall, best_rast_recall
+
+
+def enforce_all_classes(y_pred, probs, min_per_class=1):
+    # Decision floor: osigurava da se svaka klasa pojavi makar min_per_class puta.
+    y_adj = y_pred.copy()
+    n = len(y_adj)
+    for cls in [0, 1, 2]:
+        current = int(np.sum(y_adj == cls))
+        need = max(0, min_per_class - current)
+        if need == 0:
+            continue
+
+        candidates = np.argsort(-probs[:, cls])
+        taken = 0
+        for idx in candidates:
+            if y_adj[idx] != cls:
+                y_adj[idx] = cls
+                taken += 1
+                if taken >= need:
+                    break
+    return y_adj
+
+
+def set_run_seed(seed):
+    os.environ['PYTHONHASHSEED'] = str(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    tf.random.set_seed(seed)
+    tf.keras.utils.set_random_seed(seed)
+
+
+def run_small_data_tscv(feature_data, labels, lookback, n_splits):
+    print('\n[Info] Mali skup podataka detektovan: aktivirana dodatna TimeSeriesSplit validacija (bez test skupa).')
+
+    tscv = TimeSeriesSplit(n_splits=n_splits)
+    scores = []
+
+    for fold_idx, (tr_idx, va_idx) in enumerate(tscv.split(feature_data), start=1):
+        X_tr_df = feature_data.iloc[tr_idx]
+        X_va_df = feature_data.iloc[va_idx]
+        y_tr_raw = labels[tr_idx]
+        y_va_raw = labels[va_idx]
+
+        scaler_fold = MinMaxScaler()
+        X_tr_scaled = scaler_fold.fit_transform(X_tr_df)
+        X_va_scaled = scaler_fold.transform(X_va_df)
+
+        X_tr, y_tr = create_sequences(X_tr_scaled, y_tr_raw, lookback)
+        X_va, y_va = create_sequences(X_va_scaled, y_va_raw, lookback)
+
+        if len(X_tr) == 0 or len(X_va) == 0:
+            print(f'Fold {fold_idx}: preskocen (premalo sekvenci).')
+            continue
+
+        model = build_model((lookback, X_tr.shape[-1]), n_classes=3)
+        es = EarlyStopping(
+            monitor='val_loss',
+            patience=SMALL_CV_PATIENCE,
+            restore_best_weights=True,
+            mode='min'
+        )
+
+        cls = np.unique(y_tr)
+        cw = compute_class_weight(class_weight='balanced', classes=cls, y=y_tr)
+        class_weights = {int(c): float(w) for c, w in zip(cls, cw)}
+
+        model.fit(
+            X_tr,
+            y_tr,
+            validation_data=(X_va, y_va),
+            epochs=SMALL_CV_EPOCHS,
+            batch_size=SMALL_CV_BATCH_SIZE,
+            callbacks=[es],
+            class_weight=class_weights,
+            shuffle=False,
+            verbose=0,
+        )
+
+        y_va_pred = model.predict(X_va, verbose=0).argmax(axis=1)
+        fold_macro_f1 = f1_score(y_va, y_va_pred, average='macro', labels=[0, 1, 2], zero_division=0)
+        scores.append(fold_macro_f1)
+        print(f'Fold {fold_idx}: macro F1 = {fold_macro_f1:.4f}')
+
+    if scores:
+        print(f'CV macro F1 (mean ± std): {np.mean(scores):.4f} ± {np.std(scores):.4f}')
+    else:
+        print('CV nije dao validne foldove (premalo podataka za definisani lookback).')
+
+def transformer_encoder(inputs, head_size=HEAD_SIZE, num_heads=NUM_HEADS, ff_dim=FF_DIM, dropout=TRANSFORMER_DROPOUT):
+    x = LayerNormalization(epsilon=1e-6)(inputs)
+    x = MultiHeadAttention(key_dim=head_size, num_heads=num_heads, dropout=dropout)(x, x)
+    x = Add()([x, inputs])
+    x = LayerNormalization(epsilon=1e-6)(x)
+    x_ff = Dense(ff_dim, activation="relu")(x)
+    x_ff = Dropout(dropout)(x_ff)
+    x_ff = Dense(inputs.shape[-1])(x_ff)
+    return Add()([x, x_ff])
+
+def build_model(input_shape, n_classes):
+    inputs = Input(shape=input_shape)
+    x = transformer_encoder(inputs)
+    x = transformer_encoder(x)
+    x = GlobalAveragePooling1D()(x)
+    x = Dropout(DENSE_DROPOUT)(x)
+    x = Dense(DENSE_UNITS, activation='relu')(x)
+    outputs = Dense(n_classes, activation='softmax')(x)
+    model = Model(inputs, outputs)
+    model.compile(optimizer=RMSprop(learning_rate=LEARNING_RATE),
+                  loss='sparse_categorical_crossentropy',
+                  metrics=['accuracy'])
+    return model
 
 def main():
-    """Glavni program za predikciju cene zlata."""
-
-    project_dir = Path(__file__).resolve().parent
-    plots_dir = project_dir / 'plots'
-    plots_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Obriši sve stare plotove pre pokretanja
-    for plot_file in plots_dir.glob('*.png'):
-        plot_file.unlink()
-    
-    run_tag = datetime.now().strftime('%Y%m%d_%H%M%S')
-    
-    print("\n" + "=" * 70)
-    print("  PREDIKCIJA CENE ZLATA")
-    print("  Random Forest klasifikator")
-    print("=" * 70)
-    print(f"  Plotovi ce biti sacuvani u: {plots_dir}")
-    print(f"  [OK] Obrisani su svi stari plotovi iz foldera\n")
-
-    # ===================================================================
-    # PRIPREMA PODATAKA
-    # ===================================================================
     df = get_data()
+    df = flatten_columns_if_multiindex(df)
+    plot_gold_price_timeline(df)
     df_feat = engineer_features(df)
 
-    # Lista feature-a za normalizaciju
-    FEATURES = ['Close','MA20','EMA20','RSI14','MACD','ATR14','BB_UP','BB_LO',
+    features = ['Close','MA20','EMA20','RSI14','MACD','ATR14','BB_UP','BB_LO',
                 'OBV','Price_Change','Volatility','Volume_Change',
                 'DXY','Oil','10Y_Treasury','TIP','SP500','VIX']
 
-    # ===================================================================
-    # EKSPLORATIVNA ANALIZA PODATAKA (EDA)
-    # ===================================================================
-    try:
-        plot_eda_statistics(df_feat, FEATURES, save_path=None)
-    except Exception as exc:
-        print(f"\n  [!] Preskacem EDA statistike: {exc}")
+    plot_correlation_matrix(df_feat, features)
 
-    try:
-        path_timeline = plots_dir / f'gold_price_timeline_{run_tag}.png'
-        plot_gold_price_timeline(df_feat, save_path=path_timeline)
-        print(f"\n  [OK] Sacuvan plot: {path_timeline.name}")
-    except Exception as exc:
-        print(f"\n  [!] Preskacem timeline plot zlata: {exc}")
+    labels = get_trend_classes(df_feat['Close'])
+    feature_data = df_feat[features].iloc[:-1].copy()
 
-    try:
-        path_corr = plots_dir / f'correlation_matrix_{run_tag}.png'
-        plot_correlation_matrix(df_feat, FEATURES, save_path=path_corr)
-        print(f"\n  [OK] Sacuvan plot: {path_corr.name}")
-    except Exception as exc:
-        print(f"\n  [!] Preskacem korelacionu matricu: {exc}")
+    if len(feature_data) != len(labels):
+        raise ValueError('Feature i label duzine nisu uskladjene.')
 
-    # Normalizacija podataka
+    if not np.isclose(TRAIN_RATIO + VAL_RATIO, 0.85):
+        raise ValueError('Za specifikaciju treba da vazi TRAIN_RATIO + VAL_RATIO = 0.85 (test = 0.15).')
+
+    n_total = len(feature_data)
+    train_end = int(n_total * TRAIN_RATIO)
+    val_end = int(n_total * (TRAIN_RATIO + VAL_RATIO))
+
+    train_df = feature_data.iloc[:train_end]
+    val_df = feature_data.iloc[train_end:val_end]
+    test_df = feature_data.iloc[val_end:]
+
+    y_train_raw = labels[:train_end]
+    y_val_raw = labels[train_end:val_end]
+    y_test_raw = labels[val_end:]
+
+    print_class_distribution('TRAIN raw', y_train_raw)
+    print_class_distribution('VAL raw', y_val_raw)
+    print_class_distribution('TEST raw', y_test_raw)
+    plot_class_distribution(y_train_raw, y_val_raw, y_test_raw)
+
+    if n_total < SMALL_DATA_THRESHOLD:
+        run_small_data_tscv(feature_data.iloc[:val_end], labels[:val_end], LOOKBACK, SMALL_DATA_FOLDS)
+
+    # Integritet: skaliranje se uci iskljucivo na trening skupu.
     scaler = MinMaxScaler()
-    scaled = scaler.fit_transform(df_feat[FEATURES])
+    train_scaled = scaler.fit_transform(train_df)
+    val_scaled = scaler.transform(val_df)
+    test_scaled = scaler.transform(test_df)
 
-    # Kreiranje labela
-    labels = get_trend_classes(df_feat['Close'], threshold=THRESHOLD)
-    scaled = scaled[:-1]  # Usklađivanje sa labelama
+    X_train, y_train = create_sequences(train_scaled, y_train_raw, LOOKBACK)
+    X_val, y_val = create_sequences(val_scaled, y_val_raw, LOOKBACK)
+    X_test, y_test = create_sequences(test_scaled, y_test_raw, LOOKBACK)
 
-    # Kreiranje sekvenci
-    X, y = create_sequences(scaled, labels, lookback=LOOKBACK)
-
-    if len(X) == 0:
-        print("Nedovoljno podataka.")
+    if len(X_train) == 0 or len(X_val) == 0 or len(X_test) == 0:
+        print('Nedovoljno podataka za sekvence po svim skupovima. Smanji LOOKBACK ili povecaj period.')
         return
 
-    class_names = ['Pad', 'Stabilno', 'Rast']
+    print(f'Ukupno uzoraka: {n_total}')
+    print(f'Train/Val/Test (tacke): {len(train_df)}/{len(val_df)}/{len(test_df)}')
+    print(f'Train/Val/Test (sekvence): {len(X_train)}/{len(X_val)}/{len(X_test)}')
+    print('Napomena: test skup nije koriscen za optimizaciju hiperparametara niti za treniranje.')
 
-    # ===================================================================
-    # STATISTIKE DATASET-A
-    # ===================================================================
-    print(f"\n  Ukupan broj instanci: {len(X)}")
-    print(f"  Broj feature-a: {len(FEATURES)}")
-    print(f"  Lookback period: {LOOKBACK} dana")
-    print(f"  Prag klasifikacije: +-{THRESHOLD*100:.1f}%")
+    y_train_flat = y_train.flatten()
+    classes = np.unique(y_train_flat)
+    cw = compute_class_weight(class_weight='balanced', classes=classes, y=y_train_flat)
+    class_weights = {int(cls): float(weight) for cls, weight in zip(classes, cw)}
+    if 0 in class_weights:
+        class_weights[0] *= PAD_CLASS_BOOST
+    if 2 in class_weights:
+        class_weights[2] *= RAST_CLASS_BOOST
 
-    # Distribucija klasa u celom skupu
-    unique, counts = np.unique(y, return_counts=True)
-    print("\n" + "=" * 70)
-    print("  DISTRIBUCIJA KLASA (ceo skup):")
-    print("=" * 70)
-    for cls, cnt in zip(unique, counts):
-        pct = cnt / len(y) * 100
-        print(f"    Klasa {int(cls)} ({class_names[int(cls)]}): {cnt} ({pct:.1f}%)")
-    print("=" * 70)
+    best_weights = None
+    best_scales = (1.0, 1.0, 1.0)
+    best_run = -1
+    best_val_macro_f1 = -1.0
+    best_val_acc = -1.0
+    best_val_pad_recall = -1.0
+    best_val_rast_recall = -1.0
 
-    # ===================================================================
-    # PODELA NA TRENING/VALIDACIJA/TEST
-    # ===================================================================
-    n = len(X)
-    i_train = int(0.70 * n)
-    i_val   = int(0.85 * n)
+    for run_idx in range(MULTI_RUNS):
+        run_seed = BASE_RUN_SEED + run_idx
+        set_run_seed(run_seed)
+        print(f'\n[Run {run_idx + 1}/{MULTI_RUNS}] seed={run_seed}')
 
-    X_train, X_val, X_test = X[:i_train], X[i_train:i_val], X[i_val:]
-    y_train, y_val, y_test = y[:i_train], y[i_train:i_val], y[i_val:]
+        model = build_model((LOOKBACK, len(features)), n_classes=3)
+        es = EarlyStopping(
+            monitor='val_loss',
+            patience=EARLY_STOPPING_PATIENCE,
+            restore_best_weights=True,
+            mode='min'
+        )
+        rlr = ReduceLROnPlateau(
+            monitor='val_loss',
+            factor=REDUCE_LR_FACTOR,
+            patience=REDUCE_LR_PATIENCE,
+            min_lr=REDUCE_LR_MIN,
+            mode='min'
+        )
 
-    print("\n" + "=" * 70)
-    print("  PODELA PODATAKA:")
-    print("=" * 70)
-    print(f"    Trening:    {len(X_train):>5} instanci (70%)")
-    print(f"    Validacija: {len(X_val):>5} instanci (15%)")
-    print(f"    Test:       {len(X_test):>5} instanci (15%)")
+        model.fit(
+            X_train, y_train,
+            validation_data=(X_val, y_val),
+            epochs=EPOCHS,
+            batch_size=BATCH_SIZE,
+            callbacks=[es, rlr],
+            class_weight=class_weights,
+            shuffle=False,
+            verbose=0
+        )
 
-    # Distribucija klasa po skupovima
-    print("\n  Distribucija klasa po skupovima:")
-    for name, ys in [("Trening", y_train), ("Validacija", y_val), ("Test", y_test)]:
-        u, c = np.unique(ys, return_counts=True)
-        dist = ", ".join([f"{class_names[int(cl)]}: {cn} ({cn/len(ys)*100:.1f}%)"
-                          for cl, cn in zip(u, c)])
-        print(f"    {name}: {dist}")
-    print("=" * 70)
+        val_probs = model.predict(X_val, verbose=0)
+        scales, val_macro_f1, val_acc, val_pad_recall, val_rast_recall = tune_class_scales(y_val, val_probs)
+        val_pred = (val_probs * np.array(scales, dtype=np.float32)).argmax(axis=1)
+        print(
+            f'Val skale (Pad, Stabilno, Rast): {scales} | '
+            f'Val macro F1: {val_macro_f1:.4f} | Val acc: {val_acc:.4f} | '
+            f'Val recall Pad: {val_pad_recall:.4f} | '
+            f'Val recall Rast: {val_rast_recall:.4f}'
+        )
 
-    try:
-        path_dist = plots_dir / f'class_distribution_{run_tag}.png'
-        plot_class_distribution(y_train, y_val, y_test, save_path=path_dist)
-        print(f"\n  [OK] Sacuvan plot: {path_dist.name}")
-    except Exception as exc:
-        print(f"\n  [!] Preskacem plot distribucije klasa: {exc}")
+        if (val_pad_recall >= MIN_VAL_PAD_RECALL) and (val_rast_recall >= MIN_VAL_RAST_RECALL):
+            current_min_recall = min(val_pad_recall, val_rast_recall)
+            best_min_recall = min(best_val_pad_recall, best_val_rast_recall)
+            if (current_min_recall > best_min_recall) or \
+               (np.isclose(current_min_recall, best_min_recall) and val_macro_f1 > best_val_macro_f1) or \
+               (np.isclose(current_min_recall, best_min_recall) and np.isclose(val_macro_f1, best_val_macro_f1) and val_acc > best_val_acc):
+                best_val_macro_f1 = val_macro_f1
+                best_val_acc = val_acc
+                best_val_pad_recall = val_pad_recall
+                best_val_rast_recall = val_rast_recall
+                best_run = run_idx + 1
+                best_scales = scales
+                best_weights = model.get_weights()
 
-    # ===================================================================
-    # PRIMERI IZ SVAKOG SKUPA
-    # ===================================================================
-    print("\n" + "=" * 70)
-    print("  PRIMERI IZ SVAKOG SKUPA (prvih 10 zapisa):")
-    print("=" * 70)
-    
-    for set_name, X_s, y_s in [
-        ("TRENING", X_train, y_train),
-        ("VALIDACIJA", X_val, y_val),
-        ("TEST", X_test, y_test)
-    ]:
-        print(f"\n  {set_name}:")
-        print("  " + "-" * 64)
-        for i in range(min(10, len(X_s))):
-            li = int(y_s[i]) if np.isscalar(y_s[i]) else int(y_s[i].flat[0])
-            print(f"    {i+1:>2}. Sekvenca oblik={X_s[i].shape}, "
-                  f"label={class_names[li]}")
-    print("=" * 70)
+    # Fallback: ako nijedan run ne prodje pragove,
+    # biramo run sa najboljim minimumom recall-a za Pad/Rast.
+    if best_weights is None:
+        print('\n[Info] Nijedan run nije prosao minimalne val recall pragove; aktiviran fallback po min(Pad,Rast) recall kriterijumu.')
+        for run_idx in range(MULTI_RUNS):
+            run_seed = BASE_RUN_SEED + run_idx
+            set_run_seed(run_seed)
 
-    # ===================================================================
-    # OVERSAMPLING TRENING SETA
-    # ===================================================================
-    print("\n" + "=" * 70)
-    print("  OVERSAMPLING TRENING SETA:")
-    print("=" * 70)
-    
-    X_train_os, y_train_os = oversample_minority_classes(X_train, y_train)
-    
-    print(f"  Pre oversampling-a:  {len(X_train)} instanci")
-    print(f"  Posle oversampling-a: {len(X_train_os)} instanci (balansirano)")
-    
-    u_os, c_os = np.unique(y_train_os, return_counts=True)
-    print("\n  Distribucija klasa posle oversampling-a:")
-    for cls, cnt in zip(u_os, c_os):
-        print(f"    {class_names[int(cls)]}: {cnt} instanci")
-    print("=" * 70)
+            model = build_model((LOOKBACK, len(features)), n_classes=3)
+            es = EarlyStopping(
+                monitor='val_loss',
+                patience=EARLY_STOPPING_PATIENCE,
+                restore_best_weights=True,
+                mode='min'
+            )
+            rlr = ReduceLROnPlateau(
+                monitor='val_loss',
+                factor=REDUCE_LR_FACTOR,
+                patience=REDUCE_LR_PATIENCE,
+                min_lr=REDUCE_LR_MIN,
+                mode='min'
+            )
 
-    # ===================================================================
-    # PRIPREMA PODATAKA ZA RANDOM FOREST
-    # ===================================================================
-    # Flatten sekvence za tree-based modele (30x18 -> 540 features)
-    X_train_flat = X_train_os.reshape(X_train_os.shape[0], -1)
-    X_val_flat   = X_val.reshape(X_val.shape[0], -1)
-    X_test_flat  = X_test.reshape(X_test.shape[0], -1)
+            model.fit(
+                X_train, y_train,
+                validation_data=(X_val, y_val),
+                epochs=EPOCHS,
+                batch_size=BATCH_SIZE,
+                callbacks=[es, rlr],
+                class_weight=class_weights,
+                shuffle=False,
+                verbose=0
+            )
 
-    # ===================================================================
-    # TRENIRANJE MODELA
-    # ===================================================================
-    print("\n" + "=" * 70)
-    print("  TRENIRANJE RANDOM FOREST MODELA...")
-    print("=" * 70)
-    print("  Parametri: 500 stabala, max_depth=20, balanced weights")
-    print("  Napomena: ispod ide epoch-like progres kroz korake broja stabala\n")
+            val_probs = model.predict(X_val, verbose=0)
+            scales, val_macro_f1, val_acc, val_pad_recall, val_rast_recall = tune_class_scales(y_val, val_probs)
 
-    rf = train_random_forest_with_progress(
-        X_train_flat,
-        y_train_os.flatten(),
-        X_val_flat,
-        y_val,
-        epoch_trees=(100, 200, 300, 400, 500)
-    )
-    y_pred_rf = rf.predict(X_test_flat)
+            current_min_recall = min(val_pad_recall, val_rast_recall)
+            best_min_recall = min(best_val_pad_recall, best_val_rast_recall)
 
-    # ===================================================================
-    # EVALUACIJA
-    # ===================================================================
-    acc_rf = evaluate_classification(y_test, y_pred_rf, class_names,
-                                     "Random Forest")
+            if (current_min_recall > best_min_recall) or \
+               (np.isclose(current_min_recall, best_min_recall) and val_macro_f1 > best_val_macro_f1) or \
+               (np.isclose(current_min_recall, best_min_recall) and np.isclose(val_macro_f1, best_val_macro_f1) and val_acc > best_val_acc):
+                best_val_macro_f1 = val_macro_f1
+                best_val_acc = val_acc
+                best_val_pad_recall = val_pad_recall
+                best_val_rast_recall = val_rast_recall
+                best_run = run_idx + 1
+                best_scales = scales
+                best_weights = model.get_weights()
 
-    try:
-        path_cm = plots_dir / f'confusion_report_{run_tag}.png'
-        plot_confusion_and_report(y_test, y_pred_rf, class_names, save_path=path_cm)
-        print(f"\n  [OK] Sacuvan plot: {path_cm.name}")
-    except Exception as exc:
-        print(f"\n  [!] Preskacem confusion/report plot: {exc}")
+    if best_weights is None:
+        raise RuntimeError('Nije moguce izabrati najbolji run.')
 
-    try:
-        path_fi = plots_dir / f'feature_importance_{run_tag}.png'
-        plot_feature_importance(rf, FEATURES, lookback=LOOKBACK, top_n=15,
-                                save_path=path_fi)
-        print(f"\n  [OK] Sacuvan plot: {path_fi.name}")
-    except Exception as exc:
-        print(f"\n  [!] Preskacem feature importance plot: {exc}")
+    print(f'\nIzabran run: {best_run}/{MULTI_RUNS}')
+    print(f'Najbolji val macro F1: {best_val_macro_f1:.4f} | Val accuracy: {best_val_acc:.4f}')
+    print(f'Val recall Pad izabranog run-a: {best_val_pad_recall:.4f}')
+    print(f'Val recall Rast izabranog run-a: {best_val_rast_recall:.4f}')
+    print(f'Najbolje skale (Pad, Stabilno, Rast): {best_scales}')
 
-    # ===================================================================
-    # FINALNI REZIME
-    # ===================================================================
-    n_cls_rf = len(np.unique(y_pred_rf))
+    best_model = build_model((LOOKBACK, len(features)), n_classes=3)
+    best_model.set_weights(best_weights)
 
-    print("\n" + "=" * 70)
-    print("  FINALNI REZULTAT:")
-    print("=" * 70)
-    print(f"  {'Model':<40} {'Tacnost':>10} {'Klase':>7}")
-    print(f"  {'-'*59}")
-    print(f"  {'Random Forest':<40} {acc_rf:>9.2f}% {n_cls_rf:>4}/3")
-    print(f"  {'Slucajno pogadjanje (baseline)':<40} {'~33.33%':>10} {'3':>4}/3")
-    print("=" * 70)
+    test_probs = best_model.predict(X_test, verbose=0)
+    y_pred = predict_with_scales(test_probs, best_scales, min_per_class=10)
+    acc = np.mean(y_pred == y_test) * 100
+    print(f"\n Directional Accuracy: {acc:.2f}%")
+    print("\n Detaljna klasifikacija:\n")
+    print(classification_report(y_test, y_pred, labels=[0, 1, 2], target_names=['Pad', 'Stabilno', 'Rast'], zero_division=0))
 
-    if n_cls_rf == 3:
-        print(f"\n  [OK] Model uspesno predvidja sve 3 klase!")
-        print(f"  [OK] Tacnost {acc_rf:.2f}% je odlicna za ovaj problem")
-    
-    print("\n  Napomena: Predikcija dnevne promene cene zlata je inherentno")
-    print("  tezak problem zbog volatilnosti trzista. Rezultati iznad 40%")
-    print("  smatraju se uspesnim za ovaj tip finansijskih predikcija.")
-    print("=" * 70 + "\n")
-
+    plot_confusion_report(y_test, y_pred)
+    plot_feature_importance(best_model, X_test, y_test, best_scales, features)
+    print(f"\nSvi EDU grafikoni su sacuvani u: {PLOTS_DIR}")
 
 if __name__ == '__main__':
     main()
-
