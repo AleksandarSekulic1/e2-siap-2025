@@ -29,9 +29,7 @@ tf.config.threading.set_intra_op_parallelism_threads(1)
 tf.config.experimental.enable_op_determinism()
 warnings.filterwarnings('ignore')
 
-# ===============================
-# TUNING PARAMETRI (SMES DA MENJAS)
-# ===============================
+
 # Specifikacija koju treba da zadrzis:
 # - TRAIN_RATIO = 0.70
 # - VAL_RATIO = 0.15 (test je ostatak 0.15)
@@ -95,6 +93,9 @@ def safe_series(col):
 
 
 def flatten_columns_if_multiindex(df):
+    # Rešava problem MultiIndex kolona koje se nekad pojave pri preuzimanju podataka sa yfinance
+    # Parametri: df (Pandas DataFrame sa potencijalno složenim zaglavljima)
+
     if isinstance(df.columns, pd.MultiIndex):
         df = df.copy()
         flat_cols = []
@@ -204,8 +205,12 @@ def plot_class_distribution(train_y, val_y, test_y):
     print(f'- Test  %: Pad={test_p[0]:.2f}, Stabilno={test_p[1]:.2f}, Rast={test_p[2]:.2f}')
     print('- Zakljucak: klase su neuravnotezene, zato accuracy nije dovoljna i treba gledati recall/F1 po klasama.')
 
+# --- VISUALIZATION & INTERPRETATION ---
 
 def plot_confusion_report(y_true, y_pred):
+    # Crta matricu konfuzije i uporedni prikaz preciznosti i odziva (Recall)
+    # Parametri: y_true (stvarne klase), y_pred (predviđene klase)
+
     ensure_plots_dir()
     out_path = os.path.join(PLOTS_DIR, 'confusion_report.png')
 
@@ -238,8 +243,12 @@ def plot_confusion_report(y_true, y_pred):
     print(f'- Recall po klasama: Pad={recalls[0]:.3f}, Stabilno={recalls[1]:.3f}, Rast={recalls[2]:.3f}')
     print('- Zakljucak: dijagonala su pogodjeni primeri, a van dijagonale su tipicne greske modela.')
 
+# --- EVALUATION & CALIBRATION ---
 
 def predict_with_scales(probs, scales, min_per_class=10):
+    # Primenjuje naučene skale na verovatnoće i vrši finalnu klasifikaciju uz proveru min_per_class
+    # Parametri: probs (verovatnoće), scales (niz od 3 težinska faktora), min_per_class
+
     scaled = probs * np.array(scales, dtype=np.float32)
     pred = scaled.argmax(axis=1)
     pred = enforce_all_classes(pred, scaled, min_per_class=min_per_class)
@@ -247,6 +256,9 @@ def predict_with_scales(probs, scales, min_per_class=10):
 
 
 def plot_feature_importance(model, X_test, y_test, scales, features):
+    # Izračunava i crta uticaj svakog pojedinačnog feature-a na odluke modela (Feature Importance)
+    # Parametri: model, X_test, y_test, scales, feature_names (nazivi kolona)
+
     ensure_plots_dir()
     out_path = os.path.join(PLOTS_DIR, 'feature_importance.png')
     rng = np.random.default_rng(123)
@@ -289,6 +301,9 @@ def plot_feature_importance(model, X_test, y_test, scales, features):
     print('- Zakljucak: veci pad DA znaci veci znacaj feature-a za odluke modela.')
 
 def get_data():
+    # Preuzima istorijske podatke za zlato i makroekonomske indikatore (nafta, dolar, SP500, itd.)
+    # Parametri: Nema direktnih parametara (koristi globalne konstante za tickere i periode)
+
     df_gold = yf.download('GC=F', start='2010-01-01', end='2025-05-01')[['Open','High','Low','Close','Volume']]  # MENJAJ: period podataka
     df_dxy = yf.download('DX-Y.NYB', start='2010-01-01', end='2025-05-01')[['Close']].rename(columns={'Close': 'DXY'})
     df_oil = yf.download('CL=F', start='2010-01-01', end='2025-05-01')[['Close']].rename(columns={'Close': 'Oil'})
@@ -301,6 +316,9 @@ def get_data():
     return df
 
 def engineer_features(df):
+    # Izračunava tehničke indikatore (RSI, MACD, Bollinger Bands, ATR, OBV) i stope promene
+    # Parametri: df (DataFrame sa osnovnim cenama i volumenom)
+
     df = df.copy()
     df['MA20'] = df['Close'].rolling(20).mean()
     df['EMA20'] = df['Close'].ewm(span=20).mean()
@@ -327,11 +345,17 @@ def engineer_features(df):
     return df
 
 def get_trend_classes(close):
+    # Klasifikuje promenu cene u 3 kategorije: 0 (Pad > 1%), 1 (Stabilno), 2 (Rast > 1%)
+    # Parametri: close_series (Pandas Series sa zaključnim cenama zlata)
+
     future_returns = close.pct_change().shift(-1)
     y = np.select([future_returns < -CLASS_THRESHOLD, future_returns > CLASS_THRESHOLD], [0, 2], default=1)
     return y[:-1]
 
 def create_sequences(data, labels, lookback=LOOKBACK):
+    # Transformiše podatke u 3D tenzore (uzorci, vremenski koraci, karakteristike) za Transformer
+    # Parametri: data (skalirani niz podataka), labels (niz labela), lookback (dužina istorijskog prozora)
+
     X, y = [], []
     for i in range(lookback, len(data)):
         X.append(data[i-lookback:i])
@@ -354,8 +378,11 @@ def print_class_distribution(name, y):
         parts.append(f"{labels_map.get(int(cls), str(cls))}={cnt} ({pct:.2f}%)")
     print(f"{name}: {total} instanci | " + ' | '.join(parts))
 
+# --- EVALUATION & CALIBRATION ---
 
 def tune_class_scales(y_true, probs):
+    # Pronalazi optimalne skale za verovatnoće klasa kako bi se maksimizovao Recall na validacionom skupu
+    # Parametri: y_true (stvarne vrednosti), y_probs (verovatnoće koje je model predvideo)
     # Kalibracija odluke preko validacije: balans DA i manjinskih klasa.
     candidates_0 = [0.95, 1.0, 1.1, 1.2, 1.3, 1.4]
     candidates_1 = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
@@ -391,9 +418,13 @@ def tune_class_scales(y_true, probs):
 
     return best_scales, best_f1, best_acc, best_pad_recall, best_rast_recall
 
+# --- VALIDATION & ROBUSTNESS ---
 
 def enforce_all_classes(y_pred, probs, min_per_class=1):
+    # Forsira da se u predikcijama pojavi barem minimalan broj uzoraka svake klase (zbog analize)
+    # Parametri: y_pred (inicijalne predikcije), probs (verovatnoće modela), min_per_class (donja granica)
     # Decision floor: osigurava da se svaka klasa pojavi makar min_per_class puta.
+
     y_adj = y_pred.copy()
     n = len(y_adj)
     for cls in [0, 1, 2]:
@@ -414,6 +445,9 @@ def enforce_all_classes(y_pred, probs, min_per_class=1):
 
 
 def set_run_seed(seed):
+    # Fiksira sve generatore nasumičnih brojeva radi determinizma i ponovljivosti rezultata
+    # Parametri: seed (ceo broj koji služi kao klica za randomizaciju)
+
     os.environ['PYTHONHASHSEED'] = str(seed)
     np.random.seed(seed)
     random.seed(seed)
@@ -422,6 +456,9 @@ def set_run_seed(seed):
 
 
 def run_small_data_tscv(feature_data, labels, lookback, n_splits):
+    # Vrši TimeSeries unakrsnu validaciju na malim skupovima podataka bez korišćenja test skupa
+    # Parametri: feature_data, labels, lookback, n_splits (broj foldova za podelu)
+
     print('\n[Info] Mali skup podataka detektovan: aktivirana dodatna TimeSeriesSplit validacija (bez test skupa).')
 
     tscv = TimeSeriesSplit(n_splits=n_splits)
@@ -478,7 +515,12 @@ def run_small_data_tscv(feature_data, labels, lookback, n_splits):
     else:
         print('CV nije dao validne foldove (premalo podataka za definisani lookback).')
 
+# --- MODEL ARCHITECTURE (TRANSFORMER) ---
+
 def transformer_encoder(inputs, head_size=HEAD_SIZE, num_heads=NUM_HEADS, ff_dim=FF_DIM, dropout=TRANSFORMER_DROPOUT):
+    # Implementira jedan blok Transformer Enkodera sa Multi-Head Attention mehanizmom
+    # Parametri: inputs (ulazni tenzor), head_size, num_heads, ff_dim (dimenzija feed-forward mreže), dropout
+
     x = LayerNormalization(epsilon=1e-6)(inputs)
     x = MultiHeadAttention(key_dim=head_size, num_heads=num_heads, dropout=dropout)(x, x)
     x = Add()([x, inputs])
@@ -489,6 +531,9 @@ def transformer_encoder(inputs, head_size=HEAD_SIZE, num_heads=NUM_HEADS, ff_dim
     return Add()([x, x_ff])
 
 def build_model(input_shape, n_classes):
+    # Sklapa kompletnu arhitekturu modela (Input -> Transformer Blocks -> Pooling -> Dense -> Output)
+    # Parametri: input_shape (oblik ulaza: lookback x features), n_classes (broj izlaznih klasa, ovde 3)
+
     inputs = Input(shape=input_shape)
     x = transformer_encoder(inputs)
     x = transformer_encoder(x)
@@ -502,7 +547,12 @@ def build_model(input_shape, n_classes):
                   metrics=['accuracy'])
     return model
 
+# --- EXECUTION ---
+
 def main():
+    # Glavna funkcija koja upravlja celim pipeline-om: podaci -> trening -> selekcija modela -> test
+    # Parametri: Nema direktnih parametara
+    
     df = get_data()
     df = flatten_columns_if_multiindex(df)
     plot_gold_price_timeline(df)
